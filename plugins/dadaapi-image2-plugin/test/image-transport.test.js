@@ -462,6 +462,157 @@ test("classifies non-JSON HTTP failures as API errors", async () => {
   );
 });
 
+test("parseSseEvent preserves bare CR and matches single-space stripping rules", () => {
+  assert.deepEqual(parseSseEvent("data: abc\r"), { event: null, data: "abc\r" });
+  assert.deepEqual(parseSseEvent("data: a\rdata: b"), { event: null, data: "a\rdata: b" });
+  assert.deepEqual(parseSseEvent("data:\ndata: a\ndata:  b\nevent:\r\n"), { event: "", data: "\na\n b" });
+  assert.deepEqual(parseSseEvent("data:\ndata: "), { event: null, data: "\n" });
+  assert.equal(parseSseEvent("data:"), null);
+  assert.equal(parseSseEvent("\r"), null);
+});
+
+test("SSE frame splitting matches mixed CR/LF delimiters and flushes unterminated [DONE]", async () => {
+  const outputDir = temporaryDirectory();
+  const completed = `data: {"type":"image_generation.completed","b64_json":"${JPEG.toString("base64")}"}`;
+  const body = "\r\r\n\n"
+    + `event: image_generation.completed\r\n${completed}\r\n\n`
+    + "data: [DONE]";
+  const bytes = new TextEncoder().encode(body);
+  const chunks = Array.from(bytes, (byte) => Uint8Array.of(byte));
+  const result = await consumeImageStream(new Response(new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(chunk);
+      controller.close();
+    }
+  }), { headers: { "content-type": "text/event-stream" } }), {
+    ...options(outputDir),
+    operation: "generation"
+  });
+
+  assert.equal(result.partial_images.length, 0);
+  assert.equal(result.images.length, 1);
+  assert.equal(result.images[0].format, "jpeg");
+  assert.ok(fs.readFileSync(result.images[0].path).equals(JPEG));
+  assert.equal(result.stream_diagnostics.done_seen, true);
+  assert.equal(result.stream_diagnostics.event_counts["image_generation.completed"], 1);
+  assert.equal(result.stream_diagnostics.event_counts["[DONE]"], 1);
+  assert.equal(result.stream_diagnostics.bytes_received, bytes.byteLength);
+});
+
+test("SSE consumes large fragmented frames with multibyte UTF-8 splits and exact image bytes", async () => {
+  const outputDir = temporaryDirectory();
+  const partialBytes = Buffer.concat([PNG.subarray(0, 8), Buffer.alloc(256 * 1024, 7)]);
+  const finalBytes = Buffer.concat([PNG.subarray(0, 8), Buffer.alloc(512 * 1024, 9)]);
+  const body = [
+    "event: image_generation.queued\r\ndata: {\"type\":\"image_generation.queued\",\"note\":\"图像😀\",\"status\":\"queued\"}\r\n\r\n",
+    `event: image_generation.partial_image\ndata: {"type":"image_generation.partial_image","b64_json":"${partialBytes.toString("base64")}"}\n\n`,
+    `event: image_generation.completed\ndata: {"type":"image_generation.completed","b64_json":"${finalBytes.toString("base64")}"}\r\n\r\n`,
+    "data: [DONE]\r\n\r\n"
+  ].join("");
+  const bytes = new TextEncoder().encode(body);
+  const sizes = [1, 7, 513, 2, 4096, 3, 1024];
+  const chunks = [];
+  for (let offset = 0, i = 0; offset < bytes.length; i += 1) {
+    const size = sizes[i % sizes.length];
+    chunks.push(bytes.subarray(offset, Math.min(bytes.length, offset + size)));
+    offset += size;
+  }
+  const seen = [];
+  const result = await consumeImageStream(streamResponseFromBytes(chunks), {
+    ...options(outputDir),
+    maxOutputBytes: 16 * 1024 * 1024,
+    operation: "generation",
+    onPartial: async (partial, all) => seen.push([partial.kind, all.length])
+  });
+
+  assert.deepEqual(seen, [["partial", 1]]);
+  assert.equal(result.partial_images.length, 1);
+  assert.equal(result.images.length, 1);
+  assert.ok(fs.readFileSync(result.partial_images[0].path).equals(partialBytes));
+  assert.ok(fs.readFileSync(result.images[0].path).equals(finalBytes));
+  assert.equal(result.stream_diagnostics.bytes_received, bytes.byteLength);
+  assert.equal(result.stream_diagnostics.done_seen, true);
+});
+
+test("base64 fast paths preserve base64url, Unicode whitespace, pad-bit and data URL behavior", async () => {
+  const outputDir = temporaryDirectory();
+  const urlSafe = PNG.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const unicodeWhitespace = PNG.toString("base64").split("").join("\u00a0\u2028\ufeff \r\n");
+  const nonCanonicalPadBits = "iVBORw0KGgp="; // Same 8-byte PNG signature as iVBORw0KGgo=
+
+  const images = await persistImagesFromResponse({
+    data: [
+      { b64_json: urlSafe },
+      { b64_json: unicodeWhitespace },
+      { b64_json: nonCanonicalPadBits },
+      { b64_json: `data:;BASE64,${PNG.toString("base64")}` },
+      { image: `data:image/png;base64,${urlSafe}` }
+    ]
+  }, options(outputDir));
+
+  assert.equal(images.length, 5);
+  const expectedContents = [PNG, PNG, PNG.subarray(0, 8), PNG, PNG];
+  for (let i = 0; i < images.length; i += 1) {
+    assert.ok(fs.readFileSync(images[i].path).equals(expectedContents[i]));
+  }
+});
+
+test("base64 validation keeps error precedence and candidate length thresholds unchanged", async () => {
+  const outputDir = temporaryDirectory();
+  const validB64 = PNG.toString("base64");
+
+  // Invalid base64 AND longer than the pre-decode length cap must still report invalid base64.
+  await assert.rejects(
+    persistImagesFromResponse({ data: [{ b64_json: `DATA:image/png;base64,${validB64}!!!!!!!!` }] }, {
+      ...options(outputDir),
+      maxOutputBytes: 16
+    }),
+    (error) => error.code === "INVALID_IMAGE_DATA"
+      && error.message === "Image API returned invalid base64 image data."
+      && error.details === null
+  );
+
+  await assert.rejects(
+    persistImagesFromResponse({ data: [{ b64_json: validB64 }] }, { ...options(outputDir), maxOutputBytes: 16 }),
+    (error) => error.code === "INVALID_IMAGE_DATA"
+      && error.message === "Image output exceeds the 16 byte limit."
+      && error.details.max_output_bytes === 16
+  );
+
+  for (const [value, expectedMessage] of [
+    ["data:a,b;base64," + validB64, "Image API returned an unsupported data URL."],
+    ["data:image/png;base64,", "Image API returned an unsupported data URL."],
+    ["data:image/png;base64", "Image API returned an unsupported data URL."]
+  ]) {
+    await assert.rejects(
+      persistImagesFromResponse({ data: [{ b64_json: value }] }, options(outputDir)),
+      (error) => error.code === "INVALID_IMAGE_DATA" && error.message === expectedMessage
+    );
+  }
+
+  await assert.rejects(
+    persistImagesFromResponse({ data: [{ data: "AAAAAAAAAAAA" }] }, options(outputDir)),
+    (error) => error.code === "INVALID_IMAGE_DATA" && error.message === "Image response is not a supported PNG, JPEG, or WebP file."
+  );
+  await assert.rejects(
+    persistImagesFromResponse({ data: [{ data: "AAAAAAAAAA A" }] }, options(outputDir)),
+    (error) => error.code === "EMPTY_IMAGE_RESULT"
+  );
+  await assert.rejects(
+    persistImagesFromResponse({ data: [{ data: "AAAAAAAAAAA\nA" }] }, options(outputDir)),
+    (error) => error.code === "INVALID_IMAGE_DATA"
+  );
+});
+
+function streamResponseFromBytes(chunks) {
+  return new Response(new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(chunk);
+      controller.close();
+    }
+  }), { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
 function temporaryDirectory() {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "dadaapi-image2-test-"));
   temporaryDirectories.push(directory);

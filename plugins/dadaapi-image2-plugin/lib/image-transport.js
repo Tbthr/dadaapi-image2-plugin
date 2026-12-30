@@ -8,6 +8,7 @@ const DOWNLOAD_RETRY_DELAY_MS = 500;
 const DOWNLOAD_RETRY_AFTER_CAP_MS = 5000;
 const RESPONSE_SNIFF_BYTES = 4096;
 const MAX_STREAM_EVENTS = 1000;
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 export class Image2Error extends Error {
   constructor(message, options = {}) {
@@ -405,15 +406,21 @@ export async function consumeImageStream(response, options) {
     }
   };
 
+  const processChunk = (text) => {
+    const frames = parser.push(text);
+    return frames.length ? processFrames(frames) : null;
+  };
+
   try {
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
       diagnostics.bytes_received += value.byteLength;
-      await processFrames(parser.push(decoder.decode(value, { stream: true })));
+      const pending = processChunk(decoder.decode(value, { stream: true }));
+      if (pending) await pending;
     }
-    const trailingText = decoder.decode();
-    await processFrames(parser.push(trailingText));
+    const trailingPending = processChunk(decoder.decode());
+    if (trailingPending) await trailingPending;
     await processFrames(parser.finish());
   } catch (error) {
     if (error instanceof Image2Error) throw error;
@@ -464,16 +471,42 @@ export async function consumeImageStream(response, options) {
 export function parseSseEvent(frame) {
   const event = { event: null, data: "" };
   const data = [];
-  for (const line of frame.split(/\r?\n/)) {
-    if (!line || line.startsWith(":")) continue;
-    const colon = line.indexOf(":");
-    const field = colon === -1 ? line : line.slice(0, colon);
-    let value = colon === -1 ? "" : line.slice(colon + 1);
-    if (value.startsWith(" ")) value = value.slice(1);
-    if (field === "event") event.event = value;
-    if (field === "data") data.push(value);
+  const length = frame.length;
+  let start = 0;
+
+  while (start <= length) {
+    const newline = frame.indexOf("\n", start);
+    const rawEnd = newline === -1 ? length : newline;
+    const end = newline !== -1 && rawEnd > start && frame.charCodeAt(rawEnd - 1) === 13
+      ? rawEnd - 1
+      : rawEnd;
+
+    if (end > start && frame.charCodeAt(start) !== 58) {
+      const colon = frame.indexOf(":", start);
+      const hasColon = colon !== -1 && colon < end;
+      const fieldEnd = hasColon ? colon : end;
+      if (fieldEnd - start === 4 && frame.startsWith("data", start)) {
+        if (hasColon) {
+          const valueStart = frame.charCodeAt(colon + 1) === 32 ? colon + 2 : colon + 1;
+          data.push(frame.slice(valueStart, end));
+        } else {
+          data.push("");
+        }
+      } else if (fieldEnd - start === 5 && frame.startsWith("event", start)) {
+        if (hasColon) {
+          const valueStart = frame.charCodeAt(colon + 1) === 32 ? colon + 2 : colon + 1;
+          event.event = frame.slice(valueStart, end);
+        } else {
+          event.event = "";
+        }
+      }
+    }
+
+    if (newline === -1) break;
+    start = newline + 1;
   }
-  event.data = data.join("\n");
+
+  event.data = data.length > 1 ? data.join("\n") : data.length === 1 ? data[0] : "";
   return event.data ? event : null;
 }
 
@@ -595,7 +628,7 @@ function safeProviderMessage(value, secret) {
 }
 
 export function detectImageFormat(bytes) {
-  if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
+  if (bytes.length >= 8 && bytes.subarray(0, 8).equals(PNG_SIGNATURE)) {
     return { format: "png", extension: "png", mime: "image/png" };
   }
   if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
@@ -691,8 +724,10 @@ function imagePayloadFromItem(item) {
 function decodeBase64Image(value, maxOutputBytes, context) {
   let encoded = String(value || "").trim();
   if (encoded.startsWith("data:")) {
-    const match = encoded.match(/^data:[^,]*;base64,([\s\S]+)$/i);
-    if (!match) {
+    const comma = encoded.indexOf(",");
+    if (comma >= 12 && comma + 1 < encoded.length && encoded.slice(comma - 7, comma).toLowerCase() === ";base64") {
+      encoded = encoded.slice(comma + 1);
+    } else {
       throw new Image2Error("Image API returned an unsupported data URL.", {
         code: "INVALID_IMAGE_DATA",
         stage: "image_decode",
@@ -701,8 +736,9 @@ function decodeBase64Image(value, maxOutputBytes, context) {
         clientRequestId: context.clientRequestId
       });
     }
-    encoded = match[1];
   }
+  const fastBytes = decodeCleanBase64Fast(encoded, maxOutputBytes, context);
+  if (fastBytes) return fastBytes;
   encoded = encoded.replace(/\s/g, "").replace(/-/g, "+").replace(/_/g, "/");
   if (!encoded || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) {
     throw new Image2Error("Image API returned invalid base64 image data.", {
@@ -988,26 +1024,74 @@ function networkFailure(cause, context) {
   });
 }
 
+// Incremental frame splitter equivalent to splitting on /\r?\n\r?\n/ (with finish() trimming the tail).
+// carry keeps at most 3 uncommitted trailing characters between pushes so a multi-megabyte frame is
+// never repeatedly concatenated and rescanned; frameParts is joined once per completed frame.
 class SseFrameParser {
   constructor() {
-    this.buffer = "";
+    this.frameParts = [];
+    this.carry = "";
+  }
+
+  emitFrame() {
+    const count = this.frameParts.length;
+    const frame = count === 0 ? "" : count === 1 ? this.frameParts[0] : this.frameParts.join("");
+    this.frameParts = [];
+    return frame;
   }
 
   push(text) {
-    this.buffer += text;
+    const combined = this.carry + text;
     const frames = [];
-    while (true) {
-      const match = /\r?\n\r?\n/.exec(this.buffer);
-      if (!match) break;
-      frames.push(this.buffer.slice(0, match.index));
-      this.buffer = this.buffer.slice(match.index + match[0].length);
+    const length = combined.length;
+    let segmentStart = 0;
+    let searchPos = 0;
+
+    while (searchPos < length) {
+      const newline = combined.indexOf("\n", searchPos);
+      if (newline === -1) break;
+
+      const tokenStart = newline > 0 && combined.charCodeAt(newline - 1) === 13 ? newline - 1 : newline;
+      const nextCode = newline + 1 < length ? combined.charCodeAt(newline + 1) : NaN;
+
+      if (Number.isNaN(nextCode) || (nextCode === 13 && newline + 2 >= length)) {
+        const piece = combined.slice(segmentStart, tokenStart);
+        if (piece) this.frameParts.push(piece);
+        this.carry = combined.slice(tokenStart);
+        return frames;
+      }
+
+      const end = nextCode === 10
+        ? newline + 2
+        : nextCode === 13 && combined.charCodeAt(newline + 2) === 10
+          ? newline + 3
+          : -1;
+
+      if (end !== -1) {
+        const piece = combined.slice(segmentStart, tokenStart);
+        if (piece) this.frameParts.push(piece);
+        frames.push(this.emitFrame());
+        segmentStart = end;
+        searchPos = end;
+      } else {
+        searchPos = newline + 1;
+      }
     }
+
+    let holdFrom = length;
+    if (length > segmentStart && combined.charCodeAt(length - 1) === 13) {
+      holdFrom = length - 1;
+    }
+    const piece = combined.slice(segmentStart, holdFrom);
+    if (piece) this.frameParts.push(piece);
+    this.carry = combined.slice(holdFrom);
     return frames;
   }
 
   finish() {
-    const trailing = this.buffer.trim();
-    this.buffer = "";
+    if (this.carry) this.frameParts.push(this.carry);
+    this.carry = "";
+    const trailing = this.emitFrame().trim();
     return trailing ? [trailing] : [];
   }
 }
@@ -1032,8 +1116,35 @@ function findBase64Image(value) {
 }
 
 function looksLikeBase64(text) {
+  if (text.length >= 12 && !/[^A-Za-z0-9+/=_-]/.test(text)) return true;
   const compact = text.replace(/\s/g, "");
   return compact.length >= 12 && /^[A-Za-z0-9+/=_-]+$/.test(compact);
+}
+
+// Zero-regex-copy fast path for canonical base64 plus optional trailing 0-2 "=" padding.
+// Any non-clean or non-canonical input returns null and runs the exact legacy path below.
+// Never throw before the round-trip check proves encoded is pure base64 + trailing "=" signs:
+// invalid-but-oversized strings must fail with the legacy invalid-base64 error, not outputTooLarge.
+function decodeCleanBase64Fast(encoded, maxOutputBytes, context) {
+  const equalsIndex = encoded.indexOf("=");
+  const baseLength = equalsIndex === -1 ? encoded.length : equalsIndex;
+  const remainder = baseLength % 4;
+  if (remainder === 1) return null;
+  if (equalsIndex !== -1) {
+    const tailLength = encoded.length - equalsIndex;
+    if (tailLength > 2 || (tailLength === 2 && encoded.charCodeAt(equalsIndex + 1) !== 61)) return null;
+  }
+  const bytes = Buffer.from(encoded, "base64");
+  if (!bytes.length) return null;
+  const roundTrip = bytes.toString("base64");
+  const expectedLength = baseLength - remainder + (remainder === 0 ? 0 : 4);
+  if (roundTrip.length !== expectedLength) return null;
+  if (!roundTrip.startsWith(equalsIndex === -1 ? encoded : encoded.slice(0, equalsIndex))) return null;
+  if (encoded.length > Math.ceil(maxOutputBytes / 3) * 4 + 4) {
+    throw outputTooLarge(maxOutputBytes, context);
+  }
+  if (bytes.length > maxOutputBytes) throw outputTooLarge(maxOutputBytes, context);
+  return bytes;
 }
 
 function outputTooLarge(maxOutputBytes, context) {
